@@ -1,39 +1,145 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Requestly
 
-## Getting Started
+Requestly is a collaborative API client for REST and WebSocket endpoints. Save requests and connections in a workspace, run them again after a backend change, and inspect exactly what came back. A teammate can open the same collection and reproduce the request without rebuilding its headers, parameters, and body from scratch.
 
-First, run the development server:
+[![Requestly REST tester showing a successful HTTP response with a changed field type. Select to open the demo video.](docs/demo/response-comparison.gif)](docs/demo/response-comparison.mp4)
+
+**[Watch the 12-second Stageshow demo](docs/demo/response-comparison.mp4)** · A developer pins a known-good response and sends the request again. The sample API still returns `200 OK`, but its `total` field has changed from a number to a string. The animation uses illustrative responses.
+
+[Features](#what-you-can-do) · [Installation](#local-installation) · [First request](#try-it) · [Architecture](#architecture) · [Project layout](#project-layout) · [Tests](#development-checks) · [Deployment](#deployment)
+
+## What you can do
+
+| Workflow | How it helps |
+| --- | --- |
+| Build and replay REST requests | Work in tabs, set the method and URL, edit parameters, headers, and JSON bodies, then inspect status, timing, size, headers, and raw or formatted output. Saved requests retain their runs. |
+| Catch response regressions | Pin a response in **What changed?** to see added, removed, changed, or retyped fields on the next run. WebSocket comparisons also support received messages within a run. |
+| Diagnose a WebSocket session | Connect with headers, parameters, and subprotocols. Send text, JSON, or binary payloads, ping the server, and inspect individual events. Session explanations link observations back to the events that support them. |
+| Share reproducible setups | Group REST requests and socket definitions in collections. Invite teammates with scoped access and review membership changes and activity. |
+| Get optional AI assistance | Generate JSON request bodies, get request-name suggestions, or ask for the potential client impact of a response diff. Basic comparison and event-based session explanations work without a model key. |
+
+## Local installation
+
+Use Node.js 22.13 or newer, npm, Git, and Docker with the Compose plugin. The supplied Compose service runs PostgreSQL on port 5432. Have a GitHub OAuth app available for sign-in.
+
+### 1. Clone and install
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+git clone https://github.com/shubhamraj82/Requestly.git
+cd Requestly
+npm ci
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2. Configure sign-in and the database
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+In your GitHub OAuth app settings, use `http://localhost:3000` for the homepage and `http://localhost:3000/api/auth/callback/github` for the authorization callback. Create a file named `.env` in the repository root so both Next.js and the Prisma CLI can load it. Replace the three placeholder values below. Generate a signing secret with `openssl rand -base64 32`.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```dotenv
+DATABASE_URL="postgresql://postgres:postgres@localhost:5432/postgres"
+BETTER_AUTH_URL="http://localhost:3000"
+BETTER_AUTH_SECRET="replace-with-generated-secret"
+GITHUB_CLIENT_ID="replace-with-github-client-id"
+GITHUB_CLIENT_SECRET="replace-with-github-client-secret"
+```
 
-## Learn More
+| Optional variable | When to set it |
+| --- | --- |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Set both to enable Google sign-in. Register `http://localhost:3000/api/auth/callback/google` as an authorized redirect URI. |
+| `GOOGLE_GENERATIVE_AI_API_KEY` | Set a Gemini API key to enable the AI features. |
 
-To learn more about Next.js, take a look at the following resources:
+### 3. Start PostgreSQL and the app
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+docker compose up -d
+docker compose exec db pg_isready -U postgres
+npx prisma migrate deploy
+npx prisma generate
+npm run dev
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+Wait until `pg_isready` reports “accepting connections” before running the migrations. The dev script also starts the Compose service, so subsequent sessions only need `npm run dev`. Open [Requestly on localhost](http://localhost:3000).
 
-## Deploy on Vercel
+## Try it
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+1. Sign in with GitHub. Select or create a workspace and create a collection for the API you want to test.
+2. Enter an endpoint you control in **Request URL** and choose **New request**. Set the method, add any required parameters or headers, then select **Send**.
+3. Save the request to the collection and run the saved request. Open **What changed?** in the response and choose **Pin as baseline**. After changing the endpoint’s response, send it again to inspect the field paths and types that changed.
+4. To try the realtime workflow, open **WebSocket** and follow the [local echo fixture walkthrough](#test-the-websocket-editor-by-hand). It includes a working endpoint for testing messages, disconnections, and retries.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["Browser · React workspace"] -->|Server actions| REST["REST requests and collections"]
+    UI -->|HTTP commands| RT["Realtime route and socket manager"]
+    UI -->|Sign-in and invitations| Access["Auth and workspace access"]
+    REST -->|Axios| HTTP["Target HTTP API"]
+    RT <-->|WebSocket| WS["Target WebSocket server"]
+    RT -->|Server-sent events| UI
+    REST --> DB[("PostgreSQL via Prisma")]
+    RT --> DB
+    Access --> DB
+```
+
+**Request execution.** The browser manages tabs and drafts. A Next.js server action checks the user’s workspace permissions and sends the HTTP request using Axios. For a saved request, it records the result as a `RequestRun`. An unsaved request returns its result directly. The response viewer compares the result with the baseline selected for that request.
+
+**Realtime execution.** The browser sends connect, send, and disconnect commands to `/api/realtime`. A long-lived Node.js process owns each upstream socket, writes ordered events to PostgreSQL, and streams committed events to the browser. Reopening a run reads its stored history. This design determines the [deployment requirements](#runtime).
+
+**Access and data ownership.** Better Auth establishes the session. Server-side permission checks govern operations on the selected workspace. A workspace owns collections, a collection groups REST requests and socket definitions, and socket runs have ordered events. Workspace memberships, invitations, and activity are separate records. See the [Prisma schema](prisma/schema.prisma).
+
+## Technology and engineering skills
+
+| Area | Technologies | Where to see the technique |
+| --- | --- | --- |
+| Application and UI | Next.js 16 App Router, React 19, TypeScript, Tailwind CSS 4, Lucide | Server-rendered workspace routes with interactive request editors and reusable controls |
+| Client state | Zustand, TanStack Query | Request tabs and drafts, server-backed collections, and mutations |
+| Networking | Axios, Node.js, `ws`, server-sent events | HTTP execution, socket lifecycle management, reconnects, and incremental timeline delivery |
+| Persistence | PostgreSQL, Prisma ORM 6, Docker Compose | Relational modeling, migrations, transactions, and persistent run history |
+| Identity and access | Better Auth, GitHub and optional Google OAuth | Session handling, role-based permissions, scoped invitations, and audit records |
+| AI and validation | Vercel AI SDK, Google Gemini, Zod | Structured generation for request bodies and explanations of response changes |
+| Verification | Node.js test runner, integration scripts, Playwright Core | Event interpretation, workspace isolation, and browser checks for the realtime tester |
+
+## Project layout
+
+```text
+src/
+├── app/                  Next.js pages, layouts, and route handlers
+│   ├── (auth)/           Sign-in flow
+│   ├── (workspace)/      REST workspace and realtime tester
+│   ├── api/              Auth, AI, invitations, realtime, and access endpoints
+│   ├── invite/[token]/   Invitation entry point
+│   └── join/             Invitation review and acceptance
+├── modules/
+│   ├── request/          REST editor, draft store, execution, and response viewer
+│   ├── collections/      Collection folders, saved requests, and mutations
+│   ├── realtime/         Socket transport, timeline, and session explanations
+│   ├── comparison/       Baseline controls and structural response diff
+│   ├── workspace/        Membership, permissions, invitations, and activity
+│   ├── authentication/   User actions and account controls
+│   ├── layout/           Workspace header, picker, and navigation state
+│   └── ai/               AI feature hooks and service calls
+├── components/           Shared UI and app providers
+├── hooks/                Shared React hooks
+└── lib/                  Database, auth, environment, and model configuration
+prisma/                   Database schema and versioned SQL migrations
+tests/                    Unit, integration, browser, and fixture scripts
+docs/demo/                Walkthrough video and preview
+docker-compose.yml        Local PostgreSQL service
+```
+
+## Development checks
+
+| Command | What it exercises |
+| --- | --- |
+| `npm run lint` | ESLint checks |
+| `npm run test:session` | Session explanation logic against recorded event shapes |
+| `node tests/workspace-access.mjs` | Workspace access and invitation integration tests against the local app and database |
+| `node tests/realtime.mjs` | Socket lifecycle, history, and access checks against the fixture-enabled app |
+| `npm run test:realtime:browser` | Realtime integration suite with Chrome checks for the session explanation UI |
+| `npm run build` | Prisma Client generation and production Next.js build |
+| `npm start` | Serve the production build |
+
+For integration checks, use a local development database with migrations applied. The app and test processes need the same database URL and signing secret. The browser suite uses Chrome and accepts `CHROME_PATH` for a custom executable. See the fixture and access instructions below for server flags and ports.
 
 ## WebSocket testing
 
